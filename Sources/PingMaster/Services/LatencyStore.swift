@@ -23,7 +23,15 @@ final class LatencyStore {
     // hostID -> [hourIndexString: Agg]
     private var data: [String: [String: Agg]] = [:]
     private let url: URL
-    private let ioQueue = DispatchQueue(label: "LatencyStore.io")
+    private let ioQueue = DispatchQueue(label: "LatencyStore.io", qos: .utility)
+
+    // Coalesced persistence: record() only mutates memory + marks dirty; a
+    // background timer flushes at most once per `flushInterval` instead of
+    // re-encoding the whole dictionary on every ping.
+    private let lock = NSLock()
+    private var dirty = false
+    private var flushTimer: DispatchSourceTimer?
+    private let flushInterval: TimeInterval = 15
 
     private init() {
         let dir = FileManager.default
@@ -32,6 +40,15 @@ final class LatencyStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         url = dir.appendingPathComponent("latency.json")
         load()
+        startFlushTimer()
+    }
+
+    private func startFlushTimer() {
+        let t = DispatchSource.makeTimerSource(queue: ioQueue)
+        t.schedule(deadline: .now() + flushInterval, repeating: flushInterval, leeway: .seconds(2))
+        t.setEventHandler { [weak self] in self?.flush() }
+        t.resume()
+        flushTimer = t
     }
 
     private static func hourIndex(_ date: Date) -> Int { Int(date.timeIntervalSince1970 / 3600) }
@@ -39,6 +56,7 @@ final class LatencyStore {
     func record(hostID: UUID, ms: Double, at date: Date = Date()) {
         let hid = hostID.uuidString
         let key = String(Self.hourIndex(date))
+        lock.lock()
         var host = data[hid] ?? [:]
         if var agg = host[key] {
             agg.count += 1
@@ -50,13 +68,14 @@ final class LatencyStore {
             host[key] = Agg(count: 1, sum: ms, minV: ms, maxV: ms)
         }
         data[hid] = host
-        save()
+        dirty = true
+        lock.unlock()
     }
 
     /// Fixed-axis slots for the chart: hours 0–23 of today, days of the current
     /// month, or months of the current year. Empty slots are nil (gaps).
     func slottedSeries(hostID: UUID, period: ChartPeriod) -> [LatencyPoint?] {
-        let host = data[hostID.uuidString] ?? [:]
+        lock.lock(); let host = data[hostID.uuidString] ?? [:]; lock.unlock()
         let cal = Calendar.current
         let now = Date()
 
@@ -100,21 +119,23 @@ final class LatencyStore {
     }
 
     func clear(hostID: UUID) {
-        data.removeValue(forKey: hostID.uuidString)
-        save()
+        lock.lock(); data.removeValue(forKey: hostID.uuidString); dirty = true; lock.unlock()
     }
 
     func clearAll() {
-        data.removeAll()
-        save()
+        lock.lock(); data.removeAll(); dirty = true; lock.unlock()
     }
 
-    private func save() {
+    /// Writes the current state to disk if anything changed since the last
+    /// flush. Called periodically by the timer and synchronously on app quit.
+    func flush() {
+        lock.lock()
+        guard dirty else { lock.unlock(); return }
         let snapshot = data
-        ioQueue.async { [url] in
-            if let encoded = try? JSONEncoder().encode(snapshot) {
-                try? encoded.write(to: url)
-            }
+        dirty = false
+        lock.unlock()
+        if let encoded = try? JSONEncoder().encode(snapshot) {
+            try? encoded.write(to: url)
         }
     }
 

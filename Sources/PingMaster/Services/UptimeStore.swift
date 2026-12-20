@@ -15,7 +15,27 @@ final class UptimeStore {
     // hostID -> [hourEpochString: Bucket]
     private var buckets: [String: [String: Bucket]] = [:]
 
-    private init() { load() }
+    // Coalesced persistence: record() only mutates memory + marks dirty; a
+    // background timer flushes at most once per `flushInterval`. Avoids
+    // re-encoding the whole dictionary on every single ping (the old hot path).
+    private let lock = NSLock()
+    private var dirty = false
+    private let ioQueue = DispatchQueue(label: "UptimeStore.io", qos: .utility)
+    private var flushTimer: DispatchSourceTimer?
+    private let flushInterval: TimeInterval = 15
+
+    private init() {
+        load()
+        startFlushTimer()
+    }
+
+    private func startFlushTimer() {
+        let t = DispatchSource.makeTimerSource(queue: ioQueue)
+        t.schedule(deadline: .now() + flushInterval, repeating: flushInterval, leeway: .seconds(2))
+        t.setEventHandler { [weak self] in self?.flush() }
+        t.resume()
+        flushTimer = t
+    }
 
     // Epoch hour index (hours since 1970), stable across launches.
     private static func hourIndex(_ date: Date) -> Int {
@@ -25,13 +45,15 @@ final class UptimeStore {
     func record(hostID: UUID, up: Bool, at date: Date = Date()) {
         let hid = hostID.uuidString
         let hour = String(Self.hourIndex(date))
+        lock.lock()
         var host = buckets[hid] ?? [:]
         var b = host[hour] ?? Bucket(up: 0, total: 0)
         b.total += 1
         if up { b.up += 1 }
         host[hour] = b
         buckets[hid] = host
-        save()
+        dirty = true
+        lock.unlock()
     }
 
     /// Heatmap grid: `days` rows (row 0 = oldest day, last = today),
@@ -39,7 +61,7 @@ final class UptimeStore {
     /// no data for that hour.
     func grid(hostID: UUID, days: Int) -> [[Double?]] {
         let hid = hostID.uuidString
-        let host = buckets[hid] ?? [:]
+        lock.lock(); let host = buckets[hid] ?? [:]; lock.unlock()
         let cal = Calendar.current
         let startOfToday = cal.startOfDay(for: Date())
 
@@ -66,17 +88,22 @@ final class UptimeStore {
     }
 
     func clear(hostID: UUID) {
-        buckets.removeValue(forKey: hostID.uuidString)
-        save()
+        lock.lock(); buckets.removeValue(forKey: hostID.uuidString); dirty = true; lock.unlock()
     }
 
     func clearAll() {
-        buckets.removeAll()
-        save()
+        lock.lock(); buckets.removeAll(); dirty = true; lock.unlock()
     }
 
-    private func save() {
-        if let data = try? JSONEncoder().encode(buckets) {
+    /// Writes the current state to disk if anything changed since the last
+    /// flush. Called periodically by the timer and synchronously on app quit.
+    func flush() {
+        lock.lock()
+        guard dirty else { lock.unlock(); return }
+        let snapshot = buckets
+        dirty = false
+        lock.unlock()
+        if let data = try? JSONEncoder().encode(snapshot) {
             UserDefaults.standard.set(data, forKey: key)
         }
     }

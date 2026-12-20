@@ -18,6 +18,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         monitoringService.startAll()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        // Persist any buffered aggregates that the periodic flush hasn't written.
+        UptimeStore.shared.flush()
+        LatencyStore.shared.flush()
+    }
+
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusIcon()
